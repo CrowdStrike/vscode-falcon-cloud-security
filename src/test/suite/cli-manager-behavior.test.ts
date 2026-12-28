@@ -141,9 +141,30 @@ suite('FcsCliManager Behavior Tests', () => {
         assert.strictEqual((manager as any).validateProxyInput('http://127.0.0.1:8080'), null);
     });
 
+    test('validateProxyInput: returns null for credentials with a malformed percent escape', () => {
+        sandbox.stub(vscode.window, 'showWarningMessage');
+        assert.strictEqual((manager as any).validateProxyInput('http://user:p%ZZw@proxy.example.com:8080'), null);
+    });
+
+    test('validateProxyInput: accepts percent-encoded credentials', () => {
+        assert.strictEqual((manager as any).validateProxyInput('http://user:p%40ss@proxy.example.com:8080'), 'http://user:p%40ss@proxy.example.com:8080');
+    });
+
     test('validateProxyInput: returns null for malformed proxy URL', () => {
         sandbox.stub(vscode.window, 'showWarningMessage');
         assert.strictEqual((manager as any).validateProxyInput('not-a-url'), null);
+    });
+
+    test('downloadCli: does not start the download when the entered proxy is rejected', async () => {
+        sandbox.stub(vscode.window, 'showWarningMessage');
+        const progress = sandbox.stub(vscode.window, 'withProgress');
+        await assert.rejects(
+            manager.downloadCli({ clientId: 'id', clientSecret: 'secret', apiUrl: 'https://api.crowdstrike.com', proxyUrl: 'http://user:p%ZZw@proxy.example.com:8080' } as any),
+            /not downloaded: the proxy URL was rejected/,
+            'callers must not treat it as an installed CLI'
+        );
+        assert.ok(progress.notCalled, 'no request is made without the proxy the user asked for');
+        assert.strictEqual((manager as any).sessionProxyUrl, null);
     });
 
     // --- getValidatedProxyConfig ---

@@ -7,9 +7,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
+import * as http from 'http';
+import * as net from 'net';
 import { spawn } from 'child_process';
 import * as semver from 'semver';
 import axios from 'axios';
+import { HttpsProxyAgent } from 'https-proxy-agent';
+import { getProxyForUrl } from 'proxy-from-env';
 import * as tar from 'tar';
 import { ErrorHandler } from '../utils/errorHandler';
 import { TIMEOUTS, LIMITS, CLI_VERSION } from '../utils/constants';
@@ -21,6 +25,49 @@ import {
     SecurityFinding,
     CliError,
     FcsCliScanResult} from '../types';
+
+/**
+ * HttpsProxyAgent that only ever hands axios a CONNECT tunnel.
+ *
+ * - A non-200 CONNECT reply fails the request. HttpsProxyAgent otherwise replays the proxy's reply to the HTTP client
+ *   as if the origin sent it, so a proxy could answer with a redirect to a host of its choosing and have the request,
+ *   credentials and all, re-sent there.
+ * - Reaching the proxy and getting its CONNECT reply has a deadline. axios only starts its own timeout once it has a
+ *   socket, which comes after CONNECT, so a proxy that accepts the connection and never answers would hang the request.
+ */
+class TunnelOnlyProxyAgent extends HttpsProxyAgent<string> {
+    constructor(proxy: URL, private readonly connectTimeoutMs: number) {
+        super(proxy);
+    }
+
+    async connect(req: http.ClientRequest, opts: Parameters<HttpsProxyAgent<string>['connect']>[1]): Promise<net.Socket> {
+        let status: number | undefined;
+        req.once('proxyConnect', (reply: { statusCode: number }) => { status = reply.statusCode; });
+
+        let timedOut = false;
+        let timer: NodeJS.Timeout | undefined;
+        const connecting = super.connect(req, opts);
+        const deadline = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+                timedOut = true;
+                reject(new Error(`Proxy did not answer CONNECT within ${this.connectTimeoutMs / 1000} seconds`));
+            }, this.connectTimeoutMs);
+        });
+        // A connect that settles after the deadline would leave its socket open.
+        connecting.then(socket => { if (timedOut) { socket.destroy(); } }, () => { /* already failed */ });
+
+        try {
+            const socket = await Promise.race([connecting, deadline]);
+            if (status !== 200) {
+                socket.destroy();
+                throw new Error(`Proxy refused the tunnel to ${opts.host}:${opts.port} (CONNECT returned ${status ?? 'no status'})`);
+            }
+            return socket;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+}
 
 // API Response interfaces for type safety
 interface CrowdStrikeAuthResponse {
@@ -72,27 +119,41 @@ export class FcsCliManager {
         return this.sessionProxyUrl;
     }
 
-    private getAxiosConfigWithProxy(baseConfig: object = {}): object {
-        const proxyUrl = this.getValidatedProxyConfig();
+    /**
+     * Routes requests through the proxy the user entered, or else one from HTTP(S)_PROXY, with a CONNECT tunnel, so
+     * the proxy only sees the target host and never the request: credentials, tokens and download responses stay
+     * inside TLS to the origin. axios's own proxy handling is disabled, because some axios versions (1.16.0 and
+     * earlier) forward https requests to an http proxy in plaintext; the agent tunnels whatever the axios version.
+     *
+     * With http.proxySupport "override" (VS Code's default) or "on", VS Code replaces this agent with its own, so the
+     * request follows VS Code's proxy settings instead; it is still TLS to the origin.
+     */
+    private getAxiosConfigWithProxy(targetUrl: string, baseConfig: object = {}): object {
+        // With the form blank, a proxy from HTTP(S)_PROXY (honouring NO_PROXY) goes through the same agent, so it gets
+        // the same CONNECT-only handling rather than axios's built-in tunnel.
+        const proxyUrl = this.getValidatedProxyConfig() || getProxyForUrl(targetUrl) || null;
 
         if (!proxyUrl) {
-            return baseConfig;
+            return { ...baseConfig, proxy: false };
         }
 
+        let proxy: URL;
         try {
-            const url = new URL(proxyUrl);
-            return {
-                ...baseConfig,
-                proxy: {
-                    protocol: url.protocol.replace(':', ''),
-                    host: url.hostname,
-                    port: url.port ? parseInt(url.port, 10) : (url.protocol === 'https:' ? 443 : 80),
-                    ...(url.username ? { auth: { username: url.username, password: url.password || '' } } : {})
-                }
-            };
+            proxy = new URL(proxyUrl);
         } catch {
-            return baseConfig;
+            // Never fall back to a direct connection when a proxy was asked for. The message leaves the URL out, as
+            // it may hold credentials.
+            throw new Error('The proxy URL is not valid; expected the form http://proxy.example.com:8080');
         }
+        return {
+            ...baseConfig,
+            proxy: false,
+            // Proxy credentials in the URL go in Proxy-Authorization on the CONNECT request only.
+            httpsAgent: new TunnelOnlyProxyAgent(proxy, TIMEOUTS.API_REQUEST),
+            // A redirect would re-send the request, credentials included, to wherever it points, outside the tunnel
+            // the agent checked.
+            maxRedirects: 0
+        };
     }
 
     private validateProxyInput(proxyUrl?: string): string | null {
@@ -115,6 +176,17 @@ export class FcsCliManager {
                 hostname.startsWith('127.') || hostname === '0.0.0.0') {
                 void vscode.window.showWarningMessage(
                     'Localhost/loopback proxy addresses are not allowed.'
+                );
+                return null;
+            }
+            // The proxy agent percent-decodes the username and password, so a malformed escape would only fail
+            // later as "URI malformed". The message doesn't echo the URL, which holds the password.
+            try {
+                decodeURIComponent(url.username);
+                decodeURIComponent(url.password);
+            } catch {
+                void vscode.window.showWarningMessage(
+                    'Invalid proxy credentials: percent-encode special characters in the username and password (for example %40 for @).'
                 );
                 return null;
             }
@@ -347,6 +419,11 @@ export class FcsCliManager {
      */
     public async downloadCli(credentials: ApiCredentials): Promise<void> {
         this.sessionProxyUrl = this.validateProxyInput(credentials.proxyUrl);
+        // A proxy was entered but rejected (validateProxyInput has said why). Don't fall back to a direct connection,
+        // and don't let callers treat this as an installed CLI.
+        if (credentials.proxyUrl?.trim() && !this.sessionProxyUrl) {
+            throw new Error('FCS CLI was not downloaded: the proxy URL was rejected.');
+        }
         try {
         await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
@@ -886,10 +963,11 @@ export class FcsCliManager {
         const requestBody = `client_id=${encodedClientId}&client_secret=${encodedClientSecret}`;
 
         try {
+            const tokenUrl = `${credentialsCopy.apiUrl}/oauth2/token`;
             const response = await axios.post(
-                `${credentialsCopy.apiUrl}/oauth2/token`,
+                tokenUrl,
                 requestBody,
-                this.getAxiosConfigWithProxy({
+                this.getAxiosConfigWithProxy(tokenUrl, {
                     headers: {
                         'Content-Type': 'application/x-www-form-urlencoded',
                         'Accept': 'application/json'
@@ -906,6 +984,10 @@ export class FcsCliManager {
 
             return authResponse.access_token;
         } catch (error) {
+            if (axios.isAxiosError(error) && !error.response) {
+                // No HTTP response: the connection, proxy or TLS failed. Its message says which.
+                throw new Error(`Authentication failed: ${error.message}`);
+            }
             if (axios.isAxiosError(error)) {
                 const status = error.response?.status;
                 const statusText = error.response?.statusText || '';
@@ -938,9 +1020,10 @@ export class FcsCliManager {
     ): Promise<CliDownloadInfo> {
         try {
             // Get available downloads from CrowdStrike FCS API using correct endpoint with proper filtering
+            const enumerateUrl = `${apiUrl}/csdownloads/entities/files/enumerate/v1?arch=${platform.arch}&os=${platform.os}`;
             const response = await axios.get(
-                `${apiUrl}/csdownloads/entities/files/enumerate/v1?arch=${platform.arch}&os=${platform.os}`,
-                this.getAxiosConfigWithProxy({
+                enumerateUrl,
+                this.getAxiosConfigWithProxy(enumerateUrl, {
                     headers: {
                         'Authorization': `Bearer ${token}`,
                         'Accept': 'application/json'
@@ -992,9 +1075,10 @@ export class FcsCliManager {
                 : compatibleFiles[compatibleFiles.length - 1];
 
             // Get actual download URL using file name and version
+            const downloadInfoUrl = `${apiUrl}/csdownloads/entities/files/download/v1?file_name=${encodeURIComponent(platformDownload.file_name)}&file_version=${encodeURIComponent(platformDownload.version)}`;
             const downloadResponse = await axios.get(
-                `${apiUrl}/csdownloads/entities/files/download/v1?file_name=${encodeURIComponent(platformDownload.file_name)}&file_version=${encodeURIComponent(platformDownload.version)}`,
-                this.getAxiosConfigWithProxy({
+                downloadInfoUrl,
+                this.getAxiosConfigWithProxy(downloadInfoUrl, {
                     headers: {
                         'Authorization': `Bearer ${token}`,
                         'Accept': 'application/json'
@@ -1024,6 +1108,9 @@ export class FcsCliManager {
 
             return { url: downloadUrl, hash: fileHash, fileName: platformDownload.file_name };
         } catch (error) {
+            if (axios.isAxiosError(error) && !error.response) {
+                throw new Error(`Failed to get FCS CLI download URL: ${error.message}`);
+            }
             if (axios.isAxiosError(error)) {
                 const status = error.response?.status;
                 const statusText = error.response?.statusText || '';
@@ -1048,7 +1135,7 @@ export class FcsCliManager {
     private async downloadCliArchive(downloadUrl: string, expectedHash: string, fileName: string): Promise<string> {
         console.log(`📥 Downloading CLI archive...`);
 
-        const response = await axios.get(downloadUrl, this.getAxiosConfigWithProxy({
+        const response = await axios.get(downloadUrl, this.getAxiosConfigWithProxy(downloadUrl, {
             responseType: 'stream',
             timeout: TIMEOUTS.DOWNLOAD,
             maxContentLength: LIMITS.MAX_DOWNLOAD_SIZE,
